@@ -52,6 +52,12 @@ def main(argv: list[str] | None = None) -> int:
     p_flat.add_argument("--rent", type=float, default=None)
     p_flat.add_argument("--hausgeld", type=float, default=350.0)
     p_flat.add_argument("--broker", type=float, default=3.57)
+    p_flat.add_argument("--kapitalanlage", action="store_true", help="Model as buy-to-let (Kapitalanlage) instead of Eigennutzung")
+    p_flat.add_argument("--yield-pct", type=float, default=3.8, help="Gross annual rental yield %% for Kapitalanlage")
+    p_flat.add_argument("--afa", type=float, default=2.0, help="Annual AfA depreciation %% (2.0 Bestand, 3.0 Neubau)")
+    p_flat.add_argument("--appreciation", type=float, default=2.5, help="Annual property appreciation %%")
+    p_flat.add_argument("--etf-return", type=float, default=7.0, help="Annual ETF gross return %%")
+    p_flat.add_argument("--horizon", type=int, default=10, help="Projection horizon in years (default 10 for §23 EStG)")
 
     p_pkv = sub.add_parser("simulate-pkv")
     p_pkv.add_argument("--age", type=int, required=True)
@@ -84,6 +90,12 @@ def main(argv: list[str] | None = None) -> int:
             current_warm_rent_eur=args.rent,
             hausgeld_monthly_eur=args.hausgeld,
             broker_fee_pct=args.broker,
+            own_use=not args.kapitalanlage,
+            gross_rental_yield_pct=args.yield_pct,
+            afa_rate_pct=args.afa,
+            property_appreciation_pct=args.appreciation,
+            etf_return_pct=args.etf_return,
+            horizon_years=args.horizon,
         )
     elif args.cmd == "simulate-pkv":
         out = simulate_pkv_vs_gkv(

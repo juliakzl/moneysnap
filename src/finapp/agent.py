@@ -277,7 +277,11 @@ TOOLS = [
                 "current_warm_rent_eur": {"type": "number", "description": "Current monthly warm rent in EUR for buy-vs-rent delta"},
                 "hausgeld_monthly_eur": {"type": "number", "description": "Estimated monthly Hausgeld in EUR (default 350)"},
                 "broker_fee_pct": {"type": "number", "description": "Buyer broker fee % (default 3.57; use 0 if provisionsfrei)"},
-                "own_use": {"type": "boolean", "description": "True for Eigennutzung, False for Kapitalanlage"}
+                "own_use": {"type": "boolean", "description": "True for Eigennutzung, False for Kapitalanlage"},
+                "gross_rental_yield_pct": {"type": "number", "description": "Gross annual Kaltmiete yield % for Kapitalanlage (default 3.8)"},
+                "afa_rate_pct": {"type": "number", "description": "Annual building AfA depreciation % (2.0 Bestand, 3.0 Neubau)"},
+                "property_appreciation_pct": {"type": "number", "description": "Annual property appreciation % (default 2.5)"},
+                "horizon_years": {"type": "integer", "description": "Horizon in years (default 10 for §23 EStG tax-free sale)"}
             },
             "required": ["price_eur"]
         }

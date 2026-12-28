@@ -399,6 +399,34 @@ def get_financial_health_scorecard(include_live_balances: bool = True) -> dict:
     }
 
 
+def _amortize_loan(loan_eur: float, annual_rate_pct: float, annual_tilgung_pct: float, years: int) -> tuple[float, list[dict]]:
+    if loan_eur <= 0:
+        return 0.0, [{"year": y, "interest_eur": 0.0, "principal_eur": 0.0, "end_balance_eur": 0.0} for y in range(1, years + 1)]
+    r_m = (annual_rate_pct / 100.0) / 12.0
+    annuity_m = loan_eur * ((annual_rate_pct + annual_tilgung_pct) / 100.0) / 12.0
+    bal = loan_eur
+    schedule = []
+    for y in range(1, years + 1):
+        yr_int = 0.0
+        yr_prin = 0.0
+        for _ in range(12):
+            if bal <= 0:
+                break
+            interest = bal * r_m
+            pay = min(annuity_m, bal + interest)
+            principal = max(0.0, pay - interest)
+            bal = max(0.0, bal - principal)
+            yr_int += interest
+            yr_prin += principal
+        schedule.append({
+            "year": y,
+            "interest_eur": round(yr_int, 2),
+            "principal_eur": round(yr_prin, 2),
+            "end_balance_eur": round(bal, 2),
+        })
+    return round(annuity_m, 2), schedule
+
+
 def simulate_flat_purchase(
     price_eur: float,
     bundesland: str = "Berlin",
@@ -410,42 +438,84 @@ def simulate_flat_purchase(
     broker_fee_pct: float = 3.57,
     notary_and_registry_pct: float = 2.0,
     own_use: bool = True,
+    gross_rental_yield_pct: float = 3.8,
+    afa_rate_pct: float = 2.0,
+    building_share_pct: float = 80.0,
+    marginal_tax_rate_pct: float = 44.31,
+    property_appreciation_pct: float = 2.5,
+    etf_return_pct: float = 7.0,
+    rent_growth_pct: float = 2.5,
+    horizon_years: int = 10,
+    monthly_budget_eur: float = 2800.0,
+    emergency_reserve_eur: float = 18000.0,
 ) -> dict:
-    """Deterministic German flat-purchase (Baufinanzierung) calculator."""
+    """Deterministic German flat-purchase calculator: Eigennutzung, Kapitalanlage (§23 EStG + AfA), and Rent + ETFs."""
     bl_key = (bundesland or "Berlin").strip().lower()
     grest_pct = GRUNDERWERBSTEUER_PCT.get(bl_key, 6.0)
     kaufnebenkosten_pct = grest_pct + notary_and_registry_pct + broker_fee_pct
     kaufnebenkosten_eur = round(price_eur * kaufnebenkosten_pct / 100.0, 2)
     total_cost_eur = round(price_eur + kaufnebenkosten_eur, 2)
 
-    # Default equity: cover Kaufnebenkosten + 10% of purchase price
     if equity_eur is None:
-        equity_eur = round(kaufnebenkosten_eur + price_eur * 0.10, 2)
+        # Eigennutzung default: Kaufnebenkosten + 10%; Kapitalanlage default: Kaufnebenkosten only (100% financing)
+        equity_eur = round(kaufnebenkosten_eur + (price_eur * 0.10 if own_use else 0.0), 2)
 
     loan_eur = max(0.0, round(total_cost_eur - equity_eur, 2))
     ltv_pct = round(loan_eur / price_eur * 100.0, 1) if price_eur > 0 else 0.0
 
-    annual_rate = interest_rate_pct / 100.0
-    annual_tilgung = tilgung_pct / 100.0
-    monthly_annuity = round(loan_eur * (annual_rate + annual_tilgung) / 12.0, 2)
-    monthly_interest_y1 = round(loan_eur * annual_rate / 12.0, 2)
-    monthly_principal_y1 = round(loan_eur * annual_tilgung / 12.0, 2)
+    monthly_annuity, schedule = _amortize_loan(loan_eur, interest_rate_pct, tilgung_pct, horizon_years)
+    y1 = schedule[0] if schedule else {"interest_eur": 0.0, "principal_eur": 0.0, "end_balance_eur": loan_eur}
+    monthly_interest_y1 = round(y1["interest_eur"] / 12.0, 2)
+    monthly_principal_y1 = round(y1["principal_eur"] / 12.0, 2)
     total_monthly_housing = round(monthly_annuity + hausgeld_monthly_eur, 2)
 
-    # Approximate years to full repayment at constant rate
     years_to_payoff = None
+    annual_rate = interest_rate_pct / 100.0
+    annual_tilgung = tilgung_pct / 100.0
     if loan_eur > 0 and annual_tilgung > 0 and annual_rate > 0:
         r_m = annual_rate / 12.0
         if monthly_annuity > loan_eur * r_m:
             n_months = -math.log(1 - (loan_eur * r_m) / monthly_annuity) / math.log(1 + r_m)
             years_to_payoff = round(n_months / 12.0, 1)
 
-    # Compare against current wealth snapshot (without live bank call if not needed)
     snap = get_financial_health_scorecard(include_live_balances=False)
+    starting_nw = float(snap["net_worth_eur"])
     remaining_liquid = round(snap["liquid_total_eur"] - equity_eur, 2)
-    remaining_net_worth_outside_flat = round(snap["net_worth_eur"] - equity_eur, 2)
+    remaining_net_worth_outside_flat = round(starting_nw - equity_eur, 2)
+
+    # Kapitalanlage specifics (Year 1 + multi-year tax shield)
+    kapitalanlage_details = None
+    annual_kaltmiete_y1 = round(price_eur * (gross_rental_yield_pct / 100.0), 2)
+    monthly_kaltmiete_y1 = round(annual_kaltmiete_y1 / 12.0, 2)
+    # ~35% of Hausgeld is non-recoverable (Verwaltung + Instandhaltungsrücklage)
+    monthly_non_rec_hausgeld_y1 = round(hausgeld_monthly_eur * 0.35, 2)
+    annual_afa = round(total_cost_eur * (building_share_pct / 100.0) * (afa_rate_pct / 100.0), 2)
+    taxable_rental_y1 = round(
+        annual_kaltmiete_y1 - y1["interest_eur"] - (monthly_non_rec_hausgeld_y1 * 12.0) - annual_afa,
+        2,
+    )
+    annual_tax_effect_y1 = round(-taxable_rental_y1 * (marginal_tax_rate_pct / 100.0), 2)
+    monthly_tax_shield_y1 = round(annual_tax_effect_y1 / 12.0, 2)
+    monthly_net_out_of_pocket_y1 = round(
+        monthly_annuity + monthly_non_rec_hausgeld_y1 - monthly_kaltmiete_y1 - monthly_tax_shield_y1,
+        2,
+    )
+    kapitalanlage_details = {
+        "gross_rental_yield_pct": gross_rental_yield_pct,
+        "monthly_kaltmiete_y1_eur": monthly_kaltmiete_y1,
+        "monthly_non_recoverable_hausgeld_y1_eur": monthly_non_rec_hausgeld_y1,
+        "building_cost_basis_eur": round(total_cost_eur * (building_share_pct / 100.0), 2),
+        "afa_rate_pct": afa_rate_pct,
+        "annual_afa_depreciation_eur": annual_afa,
+        "taxable_rental_result_y1_eur": taxable_rental_y1,
+        "marginal_tax_rate_pct": marginal_tax_rate_pct,
+        "monthly_tax_shield_y1_eur": monthly_tax_shield_y1,
+        "monthly_net_cash_effort_after_tax_y1_eur": monthly_net_out_of_pocket_y1,
+        "spekulationsfrist_note": "Tax-free capital gains (incl. recaptured AfA) if sold after >=10 years under § 23 EStG.",
+    }
 
     rent_comparison = None
+    base_rent = current_warm_rent_eur if current_warm_rent_eur is not None else 1300.0
     if current_warm_rent_eur is not None:
         monthly_delta = round(total_monthly_housing - current_warm_rent_eur, 2)
         unrecoverable_monthly_y1 = round(monthly_interest_y1 + hausgeld_monthly_eur, 2)
@@ -460,10 +530,70 @@ def simulate_flat_purchase(
             ),
         }
 
+    # Horizon wealth comparison (Apples-to-Apples monthly budget across Eigennutzung, Kapitalanlage, Rent+ETF)
+    etf_tax_factor = 1.0 - (0.26375 * 0.70)  # 18.4625% effective German ETF tax after 30% Teilfreistellung
+    r_etf_m = (1.0 + etf_return_pct / 100.0) ** (1.0 / 12.0) - 1.0
+
+    def _grow_etf_and_cash(start_nw: float, eq_used: float, monthly_surpluses: list[float]) -> float:
+        rem = start_nw - eq_used
+        cash = min(max(0.0, rem), emergency_reserve_eur)
+        etf_val = max(0.0, rem - cash)
+        if rem < 0:
+            etf_val = rem  # deficit
+        etf_basis = max(0.0, etf_val)
+        for yr_idx, m_surplus in enumerate(monthly_surpluses):
+            cash *= 1.02  # 2% interest on cash reserve
+            for _ in range(12):
+                etf_val = etf_val * (1.0 + r_etf_m) + m_surplus
+                if m_surplus > 0:
+                    etf_basis += m_surplus
+        gains = max(0.0, etf_val - etf_basis)
+        etf_after_tax = etf_val - gains * (1.0 - etf_tax_factor)
+        return round(cash + etf_after_tax, 0)
+
+    eig_surpluses = []
+    kap_surpluses = []
+    rent_surpluses = []
+    for y_idx in range(horizon_years):
+        rent_y = base_rent * ((1.0 + rent_growth_pct / 100.0) ** y_idx)
+        hg_y = hausgeld_monthly_eur * ((1.02) ** y_idx)
+        eig_out_m = monthly_annuity + hg_y
+        eig_surpluses.append(monthly_budget_eur - eig_out_m)
+
+        # Kapitalanlage at same price_eur & equity_eur
+        km_y = annual_kaltmiete_y1 * ((1.02) ** y_idx)
+        nr_hg_y = (monthly_non_rec_hausgeld_y1 * 12.0) * ((1.02) ** y_idx)
+        int_y = schedule[y_idx]["interest_eur"]
+        tax_res_y = km_y - int_y - nr_hg_y - annual_afa
+        tax_shield_y = -tax_res_y * (marginal_tax_rate_pct / 100.0)
+        kap_flat_net_m = (monthly_annuity * 12.0 + nr_hg_y - km_y - tax_shield_y) / 12.0
+        kap_surpluses.append(monthly_budget_eur - (rent_y + kap_flat_net_m))
+
+        rent_surpluses.append(monthly_budget_eur - rent_y)
+
+    prop_end_val = price_eur * ((1.0 + property_appreciation_pct / 100.0) ** horizon_years) * 0.985  # 1.5% exit friction
+    end_loan = schedule[-1]["end_balance_eur"] if schedule else loan_eur
+    # §23 EStG: Eigennutzung always tax-free; Kapitalanlage tax-free if horizon_years >= 10
+    kap_cap_gains_tax = 0.0 if horizon_years >= 10 else max(0.0, (prop_end_val - total_cost_eur + annual_afa * horizon_years)) * (marginal_tax_rate_pct / 100.0)
+
+    eig_fin = _grow_etf_and_cash(starting_nw, equity_eur, eig_surpluses)
+    kap_fin = _grow_etf_and_cash(starting_nw, equity_eur, kap_surpluses)
+    rent_fin = _grow_etf_and_cash(starting_nw, 0.0, rent_surpluses)
+
+    horizon_comparison = {
+        "horizon_years": horizon_years,
+        "monthly_housing_and_investing_budget_eur": monthly_budget_eur,
+        "starting_net_worth_eur": round(starting_nw, 0),
+        "eigennutzung_after_tax_nw_eur": round((prop_end_val - end_loan) + eig_fin, 0),
+        "kapitalanlage_plus_rent_after_tax_nw_eur": round((prop_end_val - end_loan - kap_cap_gains_tax) + kap_fin, 0),
+        "rent_plus_etf_after_tax_nw_eur": round(rent_fin, 0),
+    }
+
     return {
         "inputs": {
             "price_eur": price_eur,
             "bundesland": bundesland,
+            "mode": "eigennutzung" if own_use else "kapitalanlage",
             "own_use": own_use,
             "interest_rate_pct": interest_rate_pct,
             "tilgung_pct": tilgung_pct,
@@ -485,8 +615,10 @@ def simulate_flat_purchase(
             "monthly_interest_year1_eur": monthly_interest_y1,
             "monthly_principal_year1_eur": monthly_principal_y1,
             "total_monthly_housing_eur": total_monthly_housing,
+            "remaining_loan_at_horizon_eur": end_loan,
             "estimated_years_to_payoff_at_constant_rate": years_to_payoff,
         },
+        "kapitalanlage": kapitalanlage_details,
         "liquidity_check": {
             "equity_covers_kaufnebenkosten": equity_eur >= kaufnebenkosten_eur,
             "current_liquid_savings_only_eur": snap["liquid_total_eur"],
@@ -495,6 +627,7 @@ def simulate_flat_purchase(
             "note": "Live checking balances excluded from quick check; verify full liquid buffer before committing.",
         },
         "rent_comparison": rent_comparison,
+        "horizon_comparison": horizon_comparison,
     }
 
 
