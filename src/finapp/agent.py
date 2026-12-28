@@ -8,6 +8,18 @@ from finapp.db import get_uncategorized_merchants, bulk_set_categories, get_stat
 from finapp.banking.fetcher import get_account_balance
 from finapp.llm import LLMConfig, complete, complete_text
 from finapp.memory import load_memory, save_memory, scan_recent_activity
+from finapp.analytics import (
+    get_financial_health_scorecard,
+    get_spending_analytics,
+    simulate_flat_purchase,
+    simulate_pkv_vs_gkv,
+)
+from finapp.context_docs import (
+    list_context_docs,
+    load_profile,
+    read_context_doc,
+    save_profile,
+)
 try:
     from finapp.rules import RULES
 except ImportError:
@@ -63,53 +75,7 @@ def query_transactions(date_from=None, date_to=None, merchant=None,
 
 
 def get_spending_summary(date_from=None, date_to=None):
-    query = "SELECT * FROM transactions WHERE 1=1"
-    params = []
-    if date_from:
-        query += " AND date >= ?"
-        params.append(date_from)
-    if date_to:
-        query += " AND date <= ?"
-        params.append(date_to)
-
-    with get_conn() as conn:
-        df = pd.read_sql(query, conn, params=params)
-
-    if df.empty:
-        return {"error": "No transactions found for this period"}
-
-    debits = df[df["type"] == "debit"].copy()
-    credits = df[df["type"] == "credit"].copy()
-    debits["amount_abs"] = debits["amount"].abs()
-
-    total_in = credits["amount"].sum()
-    total_out = debits["amount_abs"].sum()
-    savings_rate = ((total_in - total_out) / total_in * 100) if total_in > 0 else 0
-
-    top_merchants = (
-        debits.groupby("merchant")["amount_abs"]
-        .sum().sort_values(ascending=False).head(10)
-        .reset_index().to_dict(orient="records")
-    )
-
-    by_category = []
-    if debits["category"].str.strip().any():
-        by_category = (
-            debits[debits["category"] != ""]
-            .groupby("category")["amount_abs"]
-            .sum().sort_values(ascending=False)
-            .reset_index().to_dict(orient="records")
-        )
-
-    return {
-        "period": {"from": date_from, "to": date_to},
-        "total_income_eur": round(total_in, 2),
-        "total_expenses_eur": round(total_out, 2),
-        "savings_rate_pct": round(savings_rate, 1),
-        "transaction_count": len(df),
-        "top_merchants": top_merchants,
-        "by_category": by_category,
-    }
+    return get_spending_analytics(date_from=date_from, date_to=date_to)
 
 
 def get_budget_status():
@@ -126,7 +92,7 @@ def get_budget_status():
         return {"message": "No budgets set yet."}
 
     txs["amount_abs"] = txs["amount"].abs()
-    spending = txs.groupby("merchant")["amount_abs"].sum().reset_index()
+    spending = txs.groupby("category")["amount_abs"].sum().reset_index()
     spending.columns = ["category", "spent"]
     merged = budgets.merge(spending, on="category", how="left").fillna(0)
     merged["remaining_eur"] = (merged["monthly_limit"] - merged["spent"]).round(2)
@@ -139,85 +105,8 @@ def get_budget_status():
 
 
 def get_wealth_snapshot():
-    """Return current balances, allocation, and savings context."""
-    bal_personal = get_account_balance(_get_personal_id()) if _get_personal_id() else None
-    bal_joint    = get_account_balance(_get_joint_eur_id()) if _get_joint_eur_id() else None
-
-    savings_df    = get_savings_accounts()
-    savings_total = savings_df["balance"].sum() if not savings_df.empty else 0.0
-    total = (bal_personal or 0) + (bal_joint or 0) + savings_total
-
-    def pct(val):
-        return round(val / total * 100, 1) if total else 0
-
-    # Average monthly savings over last 3 months
-    _personal_id = _get_personal_id()
-    with get_conn() as conn:
-        df = pd.read_sql("""
-            SELECT date, amount, type FROM transactions
-            WHERE date >= date('now', '-3 months')
-              AND account_id = ?
-        """, conn, params=[_personal_id]) if _personal_id else pd.DataFrame()
-
-    avg_monthly_savings = 0
-    if not df.empty:
-        df["month"] = pd.to_datetime(df["date"]).dt.to_period("M").astype(str)
-        monthly = df.groupby(["month", "type"])["amount"].apply(
-            lambda x: x.abs().sum()
-        ).unstack(fill_value=0)
-        if "credit" in monthly and "debit" in monthly:
-            avg_monthly_savings = round(
-                (monthly["credit"] - monthly["debit"]).mean(), 2
-            )
-
-    with get_conn() as conn:
-        exp_df = pd.read_sql("""
-            SELECT amount FROM transactions
-            WHERE type='debit' AND date >= date('now', '-3 months')
-              AND account_id = ?
-        """, conn, params=[_personal_id]) if _personal_id else pd.DataFrame()
-    if not exp_df.empty:
-        mean_val = exp_df["amount"].abs().mean()
-        avg_monthly_expenses = round(mean_val * 30, 2) if pd.notna(mean_val) else None
-    else:
-        avg_monthly_expenses = None
-
-    savings_accounts_list = []
-    if not savings_df.empty:
-        for _, acc in savings_df.iterrows():
-            entry = {"name": acc["name"], "type": acc["type"], "balance_eur": round(acc["balance"], 2), "allocation_pct": pct(acc["balance"])}
-            if pd.notna(acc["interest_rate"]) and acc["interest_rate"]:
-                entry["interest_rate_pct"] = acc["interest_rate"]
-            try:
-                dm = acc["duration_months"]
-                if pd.notna(dm) and dm:
-                    entry["duration_months"] = int(dm)
-            except (ValueError, TypeError):
-                pass
-            if pd.notna(acc["maturity_date"]) and acc["maturity_date"]:
-                entry["maturity_date"] = acc["maturity_date"]
-            savings_accounts_list.append(entry)
-
-    return {
-        "balances": {
-            "personal_eur":   round(bal_personal or 0, 2),
-            "joint_eur":      round(bal_joint or 0, 2),
-            "savings_eur":    round(savings_total, 2),
-            "total_eur":      round(total, 2),
-        },
-        "allocation_pct": {
-            "personal": pct(bal_personal or 0),
-            "joint":    pct(bal_joint or 0),
-        },
-        "savings_accounts": savings_accounts_list,
-        "avg_monthly_savings_eur":  avg_monthly_savings,
-        "avg_monthly_expenses_eur": avg_monthly_expenses,
-        "goals": _get_goals_snapshot(
-            current_savings=savings_total,
-            avg_monthly_savings=avg_monthly_savings
-        ),
-        "monthly_salary_eur": float(get_state("monthly_salary") or 0),
-    }
+    """Return full financial health snapshot: bank accounts, savings, ETF portfolio, runway, and goals."""
+    return get_financial_health_scorecard(include_live_balances=True)
 
 
 def _get_goals_snapshot(current_savings: float, avg_monthly_savings: float) -> list:
@@ -346,6 +235,68 @@ TOOLS = [
             },
             "required": ["content"]
         }
+    },
+    {
+        "name": "list_context_docs",
+        "description": "List local personal/life context documents in context/ (e.g. profile.md, summarized work contract, insurance quotes).",
+        "input_schema": {"type": "object", "properties": {}}
+    },
+    {
+        "name": "read_context_doc",
+        "description": "Read a specific markdown or text document inside context/ by filename.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Filename inside context/, e.g. 'work_contract.md'"}
+            },
+            "required": ["name"]
+        }
+    },
+    {
+        "name": "update_profile",
+        "description": "Rewrite context/profile.md with updated personal, work, German tax/insurance, and housing context. Always pass the complete markdown file.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "content": {"type": "string", "description": "Full markdown contents of context/profile.md."}
+            },
+            "required": ["content"]
+        }
+    },
+    {
+        "name": "simulate_flat_purchase",
+        "description": "Run a deterministic German flat-purchase (Baufinanzierung) simulation: Grunderwerbsteuer by Bundesland, Kaufnebenkosten, loan/LTV, monthly annuity + Hausgeld, liquidity buffer, and buy-vs-rent comparison.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "price_eur": {"type": "number", "description": "Purchase price in EUR"},
+                "bundesland": {"type": "string", "description": "German Bundesland (default Berlin)"},
+                "equity_eur": {"type": "number", "description": "Optional equity in EUR (defaults to Kaufnebenkosten + 10%)"},
+                "interest_rate_pct": {"type": "number", "description": "Annual mortgage interest rate % (default 3.6)"},
+                "tilgung_pct": {"type": "number", "description": "Initial annual repayment rate % (default 2.0)"},
+                "current_warm_rent_eur": {"type": "number", "description": "Current monthly warm rent in EUR for buy-vs-rent delta"},
+                "hausgeld_monthly_eur": {"type": "number", "description": "Estimated monthly Hausgeld in EUR (default 350)"},
+                "broker_fee_pct": {"type": "number", "description": "Buyer broker fee % (default 3.57; use 0 if provisionsfrei)"},
+                "own_use": {"type": "boolean", "description": "True for Eigennutzung, False for Kapitalanlage"}
+            },
+            "required": ["price_eur"]
+        }
+    },
+    {
+        "name": "simulate_pkv_vs_gkv",
+        "description": "Run a deterministic German PKV vs. GKV comparison: JAEG eligibility, after-tax monthly cashflow today, and lifetime cumulative cost projection including planned children and retirement.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "age": {"type": "integer", "description": "Current age"},
+                "gross_annual_eur": {"type": "number", "description": "Gross annual salary (Brutto) in EUR"},
+                "pkv_monthly_total_eur": {"type": "number", "description": "Total monthly PKV quote (before employer subsidy) in EUR"},
+                "kids_planned": {"type": "integer", "description": "Number of children planned (default 0)"},
+                "gkv_zusatzbeitrag_pct": {"type": "number", "description": "GKV Zusatzbeitrag % (default 2.5)"},
+                "marginal_tax_rate_pct": {"type": "number", "description": "Marginal income tax rate % (default 42)"}
+            },
+            "required": ["age", "gross_annual_eur"]
+        }
     }
 ]
 
@@ -363,6 +314,7 @@ def _build_system_prompt() -> str:
     savings_goal = st.secrets.get("app", {}).get("savings_goal", "")
     savings_goal_line = f"- The user's savings goal: {savings_goal}. Always factor this into allocation advice" if savings_goal else ""
     memory = load_memory()
+    profile = load_profile()
     return f"""You are a personal finance assistant for {user_name}. You have full access to their real financial data.
 
 Account structure:
@@ -409,7 +361,15 @@ Memory rules:
 - Always keep a `Last reviewed: YYYY-MM-DD` line. After a review, set it to today.
 - Move stale "current situation" items out once they no longer apply.
 - If something stands out and memory does not explain it, ASK. Do not invent a story.
-- Ask at most 2–3 questions at a time, then write the answers back into memory."""
+- Ask at most 2–3 questions at a time, then write the answers back into memory.
+
+## Personal & Life Context (`context/profile.md`)
+Use this profile for life decisions (buying a flat, PKV vs. GKV, career/retirement). If key fields are blank when answering a life-decision question, ask 2–3 focused questions and save the answers with `update_profile`. Use `list_context_docs` / `read_context_doc` for extra notes in `context/`.
+
+Current profile:
+---
+{profile}
+---"""
 
 
 def apply_rules() -> int:
@@ -466,6 +426,11 @@ def _tool_fns() -> dict:
         "set_category": set_category,
         "scan_recent_activity": scan_recent_activity,
         "update_memory": lambda content="": save_memory(content),
+        "list_context_docs": lambda: {"docs": list_context_docs()},
+        "read_context_doc": read_context_doc,
+        "update_profile": lambda content="": save_profile(content),
+        "simulate_flat_purchase": simulate_flat_purchase,
+        "simulate_pkv_vs_gkv": simulate_pkv_vs_gkv,
     }
 
 

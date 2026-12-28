@@ -41,3 +41,7 @@ build/
 # Logs
 logs/
 src/finapp/rules.py
+
+# Personal life/decision context docs — never commit (keep only *.example.md)
+context/*
+!context/profile.example.md
