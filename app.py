@@ -13,12 +13,14 @@ from finapp.db import (init_db, get_transactions, upsert_transactions, get_state
                        set_main_account, get_main_account, update_transaction_category,
                        upsert_tr_transactions, get_tr_transactions, sync_tr_portfolio,
                        save_tr_prices, get_tr_prices,
-                       get_categories, add_category, delete_category, rename_category)
+                       get_categories, add_category, delete_category, rename_category,
+                       get_latest_bank_transaction_date)
 from finapp.investments.tr_fetcher import (tr_is_logged_in, tr_initiate_weblogin,
                                            tr_weblogin_needs_authenticator,
-                                           tr_complete_weblogin, tr_sync)
+                                           tr_complete_weblogin, tr_sync, tr_event_to_transaction)
 import yfinance as yf
-from finapp.banking.fetcher import fetch_and_store, get_account_balance, list_banks, initiate_auth, complete_auth, backfill_wealth_snapshots, restore_session, ConsentExpiredError
+from finapp.banking.fetcher import fetch_and_store, get_account_balance, list_banks, initiate_auth, complete_auth, backfill_wealth_snapshots, restore_session, ConsentExpiredError, fetch_account_details, build_account_label
+from finapp.analytics import fx_to_eur
 from finapp.investments.etf_catalog import ETF_CATALOG
 from finapp.notifier import send_summary_email, DEFAULT_WEEKLY_PROMPT, DEFAULT_MONTHLY_PROMPT
 from finapp.agent import run_agent, auto_categorize, apply_rules, REVIEW_PROMPT
@@ -366,10 +368,18 @@ def _touch(state_key: str):
 
 # --- Auto-fetch: once per hour ---
 if _minutes_since("last_sync") > 60:
-    month_start = date.today().replace(day=1)
-    with st.spinner("Syncing current month..."):
+    _latest_bank_dt = get_latest_bank_transaction_date()
+    _ninety_days_ago = date.today() - timedelta(days=89)
+    if _latest_bank_dt:
         try:
-            fetch_and_store(date_from=str(month_start))
+            _sync_from = max(_ninety_days_ago, date.fromisoformat(str(_latest_bank_dt)[:10]) - timedelta(days=7))
+        except ValueError:
+            _sync_from = _ninety_days_ago
+    else:
+        _sync_from = _ninety_days_ago
+    with st.spinner("Syncing recent transactions..."):
+        try:
+            fetch_and_store(date_from=str(_sync_from))
             _touch("last_sync")
         except ConsentExpiredError:
             # Background sync: the bank is now flagged 'expired' in the DB and is
@@ -648,10 +658,13 @@ with tab_dashboard:
     )
     _joint_factor = _joint_share_pct / 100.0
 
-    if _joint_account_ids and _joint_factor != 1.0:
-        _joint_mask = df["account_id"].isin(_joint_account_ids)
+    if not df.empty:
         df = df.copy()
-        df.loc[_joint_mask, "amount"] = df.loc[_joint_mask, "amount"] * _joint_factor
+        if "currency" in df.columns:
+            df["amount"] = df["amount"] * df["currency"].map(fx_to_eur)
+        if _joint_account_ids and _joint_factor != 1.0:
+            _joint_mask = df["account_id"].isin(_joint_account_ids)
+            df.loc[_joint_mask, "amount"] = df.loc[_joint_mask, "amount"] * _joint_factor
 
     df["date"] = pd.to_datetime(df["date"])
     df["month"] = df["date"].dt.to_period("M").astype(str)
@@ -677,6 +690,8 @@ with tab_dashboard:
         (st.session_state.get(f"bal_{r['account_id']}", 0) or 0)
         * (_joint_factor if r["account_id"] in _joint_account_ids else 1.0)
         for _, r in _bank_accs.iterrows()
+        if not str(r.get("account_id") or "").startswith("your-")
+        and str(r.get("currency") or "EUR").upper() == "EUR"
     )
     liquid_savings_total  = sum(effective_balance(acc) for _, acc in liquid_savings_df.iterrows()) if not liquid_savings_df.empty else 0.0
     liquid_total          = api_total + liquid_savings_total
@@ -1751,31 +1766,25 @@ with tab_banks:
                         _existing_ids = set(accs["account_id"].tolist())
                         _added = 0
                         for _i, _acc_id in enumerate(_acc_ids):
-                            _iban = ""
-                            _currency = ""
-                            _acc_name = ""
-                            try:
-                                _r = _requests.get(f"{BASE_URL}/accounts/{_acc_id}", headers=_headers())
-                                _r.raise_for_status()
-                                _acc_data = _r.json()
-                                _ident = (_acc_data.get("account_identifications") or [{}])[0]
-                                _iban = _ident.get("identification", "")
-                                _currency = _acc_data.get("currency", "")
-                                _acc_name = _acc_data.get("name") or _acc_data.get("product") or ""
-                            except Exception:
-                                pass
-                            if _acc_name:
-                                _label = _acc_name
-                            elif _iban:
-                                _label = f"{conn_row['display_name']} ({_iban[-4:]})"
-                            else:
-                                _label = f"{conn_row['display_name']} {_i + 1}"
-                            if _currency:
-                                _label += f" {_currency}"
+                            _det = fetch_account_details(_acc_id)
+                            _iban = _det["iban"]
+                            _currency = _det["currency"]
+                            _is_joint = _det["is_joint"]
+                            _label = build_account_label(
+                                conn_row["display_name"], _i,
+                                iban=_iban, currency=_currency, is_joint=_is_joint,
+                            )
                             if _acc_id not in _existing_ids:
                                 _added += 1
-                            upsert_bank_account(account_id=_acc_id, session_id=_sid,
-                                                display_name=_label, iban=_iban, currency=_currency)
+                            upsert_bank_account(
+                                account_id=_acc_id,
+                                session_id=_sid,
+                                display_name=_label,
+                                iban=_iban,
+                                currency=_currency,
+                                is_joint=_is_joint,
+                                preserve_custom_name=True,
+                            )
                         st.cache_data.clear()
                         st.success(f"Found {len(_acc_ids)} account(s) total, added {_added} new.")
                         st.rerun()
@@ -1918,37 +1927,39 @@ with tab_banks:
                         # Store TR events in main transactions table
                         if _tr_data["transactions"]:
                             upsert_tr_transactions(_tr_data["transactions"])
-                            _main_tx_rows = []
-                            for _ev in _tr_data["transactions"]:
-                                _amt = float(_ev.get("amount", 0))
-                                _main_tx_rows.append({
-                                    "id": f"tr-{_ev['id']}",
-                                    "account_id": "trade_republic",
-                                    "date": (_ev.get("timestamp") or "")[:10],
-                                    "amount": _amt,
-                                    "currency": _ev.get("currency", "EUR"),
-                                    "description": _ev.get("title", ""),
-                                    "merchant": _ev.get("isin") or _ev.get("title", ""),
-                                    "category": "Investments",
-                                    "type": "debit" if _amt < 0 else "credit",
-                                })
-                            upsert_transactions(_main_tx_rows)
+                            _main_tx_rows = [
+                                _tx for _ev in _tr_data["transactions"]
+                                if (_tx := tr_event_to_transaction(_ev)) is not None
+                            ]
+                            if _main_tx_rows:
+                                upsert_transactions(_main_tx_rows)
+                            try:
+                                apply_rules()
+                            except Exception:
+                                pass
 
-                        # Update TR cash balance in savings_accounts
+                        # Update TR cash balance in savings_accounts (preserving interest_rate & notes)
                         _existing_sav = get_savings_accounts()
                         _tr_sav = _existing_sav[_existing_sav["name"] == "Trade Republic Cash"] if not _existing_sav.empty else pd.DataFrame()
                         if not _tr_sav.empty:
+                            _row0 = _tr_sav.iloc[0]
+                            _prev_rate = _row0.get("interest_rate")
+                            _rate = float(_prev_rate) if pd.notna(_prev_rate) and _prev_rate else 2.25
+                            _notes = str(_row0.get("notes") or "TR cash account — synced automatically")
                             upsert_savings_account(
                                 name="Trade Republic Cash",
                                 type="flexible",
                                 balance=_tr_data["cash"],
-                                account_id=int(_tr_sav.iloc[0]["id"]),
+                                interest_rate=_rate,
+                                notes=_notes,
+                                account_id=int(_row0["id"]),
                             )
                         else:
                             upsert_savings_account(
                                 name="Trade Republic Cash",
                                 type="flexible",
                                 balance=_tr_data["cash"],
+                                interest_rate=2.25,
                                 notes="TR cash account — synced automatically",
                             )
 

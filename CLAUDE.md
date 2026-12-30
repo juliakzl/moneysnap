@@ -181,3 +181,13 @@ The app has a **Get Started** tab that shows onboarding progress and surfaces th
 - Do not hardcode secrets or account IDs in source files — always use `st.secrets`
 - Do not add per-user auth/login — this is a single-user local app by design
 - Do not change `INSERT OR REPLACE` patterns in db.py — idempotency is intentional
+
+## Agent-first context & CLI helpers
+- Personal & life-decision context lives in `context/profile.md` (gitignored, seeded from `context/profile.example.md`), plus any extra markdown/text notes you add in `context/` (e.g., summarized work contract, PKV quotes).
+- For consistent, deterministic numbers in chats (matching dashboard conventions: 50% joint share, ETF portfolio, savings projections, and Germany decision calculators), run:
+  - `uv run python -m finapp.cli health` (use `--no-live` to skip live Enable Banking API calls)
+  - `uv run python -m finapp.cli spending [--from YYYY-MM-DD] [--to YYYY-MM-DD]`
+  - `uv run python -m finapp.cli portfolio`
+  - `uv run python -m finapp.cli profile` / `uv run python -m finapp.cli docs [--read <file>]`
+  - `uv run python -m finapp.cli simulate-flat --price <EUR> --bundesland <state> [--equity <EUR>] [--rent <EUR>]`
+  - `uv run python -m finapp.cli simulate-pkv --age <years> --gross <EUR> [--pkv <EUR>] [--kids <n>]`

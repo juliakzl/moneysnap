@@ -387,41 +387,72 @@ def get_connection_session_id(conn_id: int) -> str | None:
 def reconcile_reconnected_accounts(old_session_id: str, new_session_id: str) -> int:
     """Carry an account's identity across a reconnect.
 
-    Some banks (e.g. Revolut) issue brand-new account uids on every reconnect.
-    Without reconciliation the new session's accounts get fresh ids and the old
-    transactions are orphaned from their names / main-flag / the account filter.
-
-    We match old accounts to new ones by IBAN, then for each match:
-      * reassign the old transactions to the new account_id (history continuity),
-      * carry over the user's custom display name and the is_main flag.
-
-    Returns the number of accounts reconciled.
+    Multi-currency banks (e.g. Revolut) share a single IBAN across EUR/GBP/THB
+    sub-accounts and issue brand-new account uids on every reconnect.
+    We match old accounts to new ones by (iban, currency) first, falling back to
+    iban alone only when that IBAN is unique in both sessions. For each match:
+      * reassign matching transactions from old_id to new_id,
+      * carry over custom display_name, is_main, and is_joint flags.
     """
     with get_conn() as conn:
         old = conn.execute(
-            "SELECT account_id, iban, display_name, is_main FROM bank_accounts WHERE session_id=?",
+            "SELECT account_id, COALESCE(iban, ''), COALESCE(currency, ''), display_name, is_main, COALESCE(is_joint, 0) "
+            "FROM bank_accounts WHERE session_id=?",
             (old_session_id,),
         ).fetchall()
         new = conn.execute(
-            "SELECT account_id, iban FROM bank_accounts WHERE session_id=?",
+            "SELECT account_id, COALESCE(iban, ''), COALESCE(currency, '') "
+            "FROM bank_accounts WHERE session_id=?",
             (new_session_id,),
         ).fetchall()
-        new_by_iban = {iban: aid for aid, iban in new if iban}
+
+        new_by_pair = {(iban, curr.upper()): aid for aid, iban, curr in new if iban and curr}
+        old_iban_counts = {}
+        for _, iban, *_ in old:
+            if iban:
+                old_iban_counts[iban] = old_iban_counts.get(iban, 0) + 1
+        new_iban_counts = {}
+        new_by_unique_iban = {}
+        for aid, iban, _ in new:
+            if iban:
+                new_iban_counts[iban] = new_iban_counts.get(iban, 0) + 1
+                new_by_unique_iban[iban] = aid
 
         reconciled = 0
-        for old_id, iban, display_name, is_main in old:
-            new_id = new_by_iban.get(iban) if iban else None
+        for old_id, iban, curr, display_name, is_main, is_joint in old:
+            if not iban:
+                continue
+            curr_u = curr.upper()
+            new_id = new_by_pair.get((iban, curr_u))
+            if not new_id and old_iban_counts.get(iban) == 1 and new_iban_counts.get(iban) == 1:
+                new_id = new_by_unique_iban.get(iban)
             if not new_id or new_id == old_id:
                 continue
+
+            if curr_u and new_iban_counts.get(iban, 0) > 1:
+                conn.execute(
+                    "UPDATE transactions SET account_id=? WHERE account_id=? AND UPPER(COALESCE(currency, ''))=?",
+                    (new_id, old_id, curr_u),
+                )
+            else:
+                conn.execute(
+                    "UPDATE transactions SET account_id=? WHERE account_id=?",
+                    (new_id, old_id),
+                )
             conn.execute(
-                "UPDATE transactions SET account_id=? WHERE account_id=?",
-                (new_id, old_id),
-            )
-            conn.execute(
-                "UPDATE bank_accounts SET display_name=?, is_main=? WHERE account_id=?",
-                (display_name, is_main, new_id),
+                "UPDATE bank_accounts SET display_name=?, is_main=?, is_joint=? WHERE account_id=?",
+                (display_name, is_main, is_joint, new_id),
             )
             reconciled += 1
+
+        for aid, iban, curr in new:
+            if iban and curr:
+                old_siblings = [oid for oid, oiban, *_ in old if oiban == iban and oid != aid]
+                for oid in old_siblings:
+                    conn.execute(
+                        "UPDATE transactions SET account_id=? WHERE account_id=? AND UPPER(COALESCE(currency, ''))=?",
+                        (aid, oid, curr.upper()),
+                    )
         return reconciled
 
 
@@ -441,18 +472,43 @@ def get_bank_accounts() -> pd.DataFrame:
 
 
 def upsert_bank_account(account_id: str, session_id: str, display_name: str,
-                        iban: str = "", currency: str = ""):
+                        iban: str = "", currency: str = "",
+                        is_joint: int | None = None,
+                        preserve_custom_name: bool = False):
     with get_conn() as conn:
-        conn.execute(
-            """INSERT INTO bank_accounts (account_id, session_id, display_name, iban, currency)
-               VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(account_id) DO UPDATE SET
-                   session_id   = excluded.session_id,
-                   display_name = excluded.display_name,
-                   iban         = excluded.iban,
-                   currency     = excluded.currency""",
-            (account_id, session_id, display_name, iban, currency),
-        )
+        existing = conn.execute(
+            "SELECT display_name, COALESCE(iban, ''), COALESCE(currency, ''), COALESCE(is_joint, 0) "
+            "FROM bank_accounts WHERE account_id=?",
+            (account_id,),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                """INSERT INTO bank_accounts
+                       (account_id, session_id, display_name, iban, currency, is_joint)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (account_id, session_id, display_name, iban, currency, int(is_joint or 0)),
+            )
+        else:
+            ex_name, ex_iban, ex_curr, ex_joint = existing
+            final_name = ex_name if (preserve_custom_name and ex_name) else display_name
+            final_iban = iban or ex_iban
+            final_curr = currency or ex_curr
+            final_joint = ex_joint if is_joint is None else (ex_joint or int(is_joint))
+            conn.execute(
+                """UPDATE bank_accounts
+                   SET session_id=?, display_name=?, iban=?, currency=?, is_joint=?
+                   WHERE account_id=?""",
+                (session_id, final_name, final_iban, final_curr, final_joint, account_id),
+            )
+
+
+def get_latest_bank_transaction_date() -> str | None:
+    """Return latest YYYY-MM-DD date among connected bank transactions (excluding TR)."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT MAX(date) FROM transactions WHERE account_id != 'trade_republic'"
+        ).fetchone()
+    return row[0] if row and row[0] else None
 
 
 def update_bank_account_name(account_id: str, display_name: str):

@@ -184,6 +184,13 @@ async def _fetch_transactions(api, max_items: int = 500) -> list[dict]:
             after = cursors.get("after") if isinstance(cursors, dict) else None
 
         for item in items:
+            status = str(item.get("status") or "").upper()
+            subtitle = str(item.get("subtitle") or "").lower()
+            if status in {"CANCELED", "CANCELLED", "FAILED", "REJECTED", "DECLINED"}:
+                continue
+            if any(tok in subtitle for tok in ("abgelehnt", "declined", "fehlgeschlagen", "storniert")):
+                continue
+
             amount_field = item.get("amount")
             if isinstance(amount_field, dict):
                 amount = float(amount_field.get("value", 0))
@@ -236,3 +243,58 @@ def tr_sync(phone_no: str, pin: str) -> dict:
         return {**portfolio, "transactions": txns}
 
     return asyncio.run(_run())
+
+
+def tr_event_to_transaction(ev: dict) -> dict | None:
+    """Convert a Trade Republic timeline event into a main transactions row, or None to skip."""
+    ev_id = str(ev.get("id") or "")
+    if not ev_id:
+        return None
+    ev_type = str(ev.get("type") or ev.get("eventType") or "").upper()
+    amt = float(ev.get("amount") or 0)
+
+    if ev_type.endswith("_FAILED") or ev_type == "CARD_VERIFICATION" or abs(amt) < 1e-9:
+        return None
+
+    if ev_type in {
+        "BANK_TRANSACTION_INCOMING",
+        "PAYMENT_INBOUND",
+        "BANK_TRANSACTION_OUTGOING",
+        "PAYMENT_OUTBOUND",
+    }:
+        category = "Internal Transfer"
+    elif ev_type in {
+        "SAVINGS_PLAN_EXECUTED",
+        "TRADING_SAVINGSPLAN_EXECUTED",
+        "SAVINGS_PLAN_INVOICE_CREATED",
+        "ORDER_EXECUTED",
+        "TRADING_TRADE_EXECUTED",
+        "TRADE_INVOICE",
+        "PRE_DETERMINED_TAX_BASE",
+        "SSP_CORPORATE_ACTION_CASH_NON_DIVIDEND",
+        "SSP_CORPORATE_ACTION_INSTRUMENT",
+    }:
+        category = "Investments" if amt < 0 else "Internal Transfer"
+    elif ev_type in {
+        "INTEREST_PAYOUT",
+        "INTEREST_PAYOUT_CREATED",
+        "SSP_CORPORATE_ACTION_CASH",
+        "CREDIT",
+    } or (ev_type == "CARD_REFUND" and amt > 0):
+        category = "Income / Reimbursement"
+    else:
+        category = ""
+
+    title = str(ev.get("title") or "")
+    isin = str(ev.get("isin") or "")
+    return {
+        "id": f"tr-{ev_id}",
+        "account_id": "trade_republic",
+        "date": str(ev.get("timestamp") or "")[:10],
+        "amount": amt,
+        "currency": ev.get("currency", "EUR") or "EUR",
+        "description": title,
+        "merchant": title or isin,
+        "category": category,
+        "type": "debit" if amt < 0 else "credit",
+    }
