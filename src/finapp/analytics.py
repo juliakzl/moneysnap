@@ -27,6 +27,19 @@ INVESTMENT_CATEGORIES = {"Investments", "Joint Account"}
 TRANSFER_CATEGORY = "Internal Transfer"
 SKIP_SPEND_CATEGORIES = INVESTMENT_CATEGORIES | {TRANSFER_CATEGORY}
 
+FX_RATES_TO_EUR: dict[str, float] = {
+    "EUR": 1.0,
+    "GBP": 1.18,
+    "USD": 0.92,
+    "CHF": 1.06,
+    "THB": 0.027,
+}
+
+
+def fx_to_eur(currency: str | None) -> float:
+    """Approximate FX multiplier to EUR for non-EUR spending rows."""
+    return FX_RATES_TO_EUR.get(str(currency or "EUR").upper().strip(), 1.0)
+
 # Real estate transfer tax (Grunderwerbsteuer) by German Bundesland (%)
 GRUNDERWERBSTEUER_PCT: dict[str, float] = {
     "baden-württemberg": 5.0,
@@ -115,6 +128,8 @@ def _adjusted_transactions() -> pd.DataFrame:
     if df.empty:
         return df
     df = df.copy()
+    if "currency" in df.columns:
+        df["amount"] = df["amount"] * df["currency"].map(fx_to_eur)
     bank_accs = get_bank_accounts()
     joint_ids = set(
         bank_accs[bank_accs["is_joint"] == 1]["account_id"].tolist()

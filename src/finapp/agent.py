@@ -378,46 +378,72 @@ Current profile:
 
 def apply_rules() -> int:
     """
-    Apply deterministic rules with first-match-wins logic.
-    Re-categorizes all debit transactions so updated rules take effect.
-    Returns number of transactions updated.
+    Apply deterministic rules with first-match-wins logic across merchant + description.
+    Preserves Trade Republic non-card trade/transfer classifications and tags self/joint
+    funding credits as Internal Transfer instead of inflating income.
     """
     with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT id, LOWER(merchant) FROM transactions WHERE type = 'debit'"
+        tr_protected_ids = {
+            f"tr-{r[0]}"
+            for r in conn.execute(
+                "SELECT id FROM tr_transactions WHERE COALESCE(type, '') NOT IN ('CARD_TRANSACTION', 'CARD_REFUND')"
+            ).fetchall()
+        }
+
+        debit_rows = conn.execute(
+            "SELECT id, COALESCE(merchant, ''), COALESCE(description, ''), COALESCE(category, '') "
+            "FROM transactions WHERE type = 'debit'"
         ).fetchall()
 
         updates = {}
-        for tx_id, merchant_lower in rows:
+        for tx_id, merchant, description, cur_cat in debit_rows:
+            if tx_id in tr_protected_ids and cur_cat in ("Investments", "Internal Transfer"):
+                continue
+            haystack = f"{merchant} | {description}".lower()
             for pattern, category in RULES:
-                if pattern.lower() in merchant_lower:
+                if pattern.lower() in haystack:
                     updates[tx_id] = category
                     break  # first match wins
 
         total = 0
         for tx_id, category in updates.items():
             cursor = conn.execute(
-                "UPDATE transactions SET category=? WHERE id=? AND category!=?",
-                (category, tx_id, category)
+                "UPDATE transactions SET category=? WHERE id=? AND COALESCE(category, '')!=?",
+                (category, tx_id, category),
             )
             total += cursor.rowcount
 
-        # Credit transactions: label as Reimbursement if currently miscategorized
-        # with a spending category, or uncategorized
-        spending_categories = (
+        spending_categories = {
             "Groceries", "Dining", "Transport", "Shopping", "Vinted",
             "Subscriptions", "Health", "Entertainment", "Travel",
-            "Rent", "Other", "Investments", "Kevin"
-        )
-        placeholders = ",".join("?" * len(spending_categories))
-        cursor = conn.execute(
-            f"""UPDATE transactions
-               SET category = 'Income / Reimbursement'
-               WHERE type = 'credit'
-               AND (category IS NULL OR category = '' OR category IN ({placeholders}))""",
-            list(spending_categories)
-        )
-        total += cursor.rowcount
+            "Rent", "Other", "Investments", "Kevin",
+        }
+        credit_rows = conn.execute(
+            "SELECT id, COALESCE(merchant, ''), COALESCE(description, ''), COALESCE(category, '') "
+            "FROM transactions WHERE type = 'credit'"
+        ).fetchall()
+
+        for tx_id, merchant, description, cur_cat in credit_rows:
+            if tx_id in tr_protected_ids and cur_cat == "Internal Transfer":
+                continue
+            haystack = f"{merchant} | {description}".lower()
+            matched_transfer = False
+            for pattern, category in RULES:
+                if category in ("Internal Transfer", "Joint Account") and pattern.lower() in haystack:
+                    matched_transfer = True
+                    break
+            target_cat = None
+            if matched_transfer:
+                target_cat = "Internal Transfer"
+            elif not cur_cat or cur_cat in spending_categories:
+                target_cat = "Income / Reimbursement"
+
+            if target_cat and cur_cat != target_cat:
+                cursor = conn.execute(
+                    "UPDATE transactions SET category=? WHERE id=?",
+                    (target_cat, tx_id),
+                )
+                total += cursor.rowcount
     return total
 
 

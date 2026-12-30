@@ -50,6 +50,104 @@ def _headers():
     return {"Authorization": f"Bearer {_make_token()}"}
 
 
+# --- Account metadata helpers ---
+
+def fetch_account_details(account_id: str) -> dict:
+    """Fetch IBAN, currency, holder name, and joint flag from GET /accounts/{id}/details."""
+    try:
+        resp = requests.get(
+            f"{BASE_URL}/accounts/{account_id}/details",
+            headers=_headers(),
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            return {"iban": "", "currency": "", "name": "", "is_joint": 0}
+        data = resp.json() or {}
+    except Exception:
+        return {"iban": "", "currency": "", "name": "", "is_joint": 0}
+
+    acc_id_obj = data.get("account_id") or {}
+    iban = (acc_id_obj.get("iban") if isinstance(acc_id_obj, dict) else "") or ""
+    if not iban:
+        for id_entry in data.get("all_account_ids") or []:
+            if isinstance(id_entry, dict) and id_entry.get("scheme_name") == "IBAN":
+                iban = id_entry.get("identification", "") or ""
+                break
+    if not iban:
+        for id_entry in data.get("all_account_ids") or []:
+            if isinstance(id_entry, dict) and id_entry.get("scheme_name") == "BBAN":
+                iban = id_entry.get("identification", "") or ""
+                break
+
+    currency = str(data.get("currency") or "").upper()
+    holder_name = str(data.get("name") or "")
+    product_name = str(data.get("product") or "")
+    is_joint = 1 if "&" in holder_name else 0
+    return {
+        "iban": iban,
+        "currency": currency,
+        "name": holder_name or product_name,
+        "is_joint": is_joint,
+    }
+
+
+def build_account_label(base_name: str, index: int, iban: str = "",
+                        currency: str = "", is_joint: int | bool = 0) -> str:
+    """Build a clear human-readable account label including Personal/Joint and currency."""
+    curr = (currency or "").upper().strip()
+    if is_joint:
+        label = f"{base_name} Joint"
+    elif iban:
+        label = f"{base_name} ({iban[-4:]})"
+    else:
+        label = f"{base_name} {index + 1}"
+    if curr:
+        label += f" ({curr})"
+    return label
+
+
+def _extract_or_fetch_account_meta(acc, index: int) -> tuple[str, str, str, int]:
+    """Return (account_id, iban, currency, is_joint) from session entry + /details fallback."""
+    if isinstance(acc, dict):
+        account_id = acc.get("uid", "")
+        if not account_id:
+            raise ValueError(
+                f"Account {index + 1} has no 'uid' field. "
+                f"Available keys: {list(acc.keys())}. "
+                "Please report this so support for this bank can be added."
+            )
+        currency = str(acc.get("currency") or "").upper()
+        acc_id_obj = acc.get("account_id") or {}
+        iban = (acc_id_obj.get("iban") if isinstance(acc_id_obj, dict) else "") or ""
+        if not iban:
+            for id_entry in acc.get("all_account_ids") or []:
+                if isinstance(id_entry, dict) and id_entry.get("scheme_name") == "IBAN":
+                    iban = id_entry.get("identification", "") or ""
+                    break
+        if not iban:
+            for id_entry in acc.get("all_account_ids") or []:
+                if isinstance(id_entry, dict) and id_entry.get("scheme_name") == "BBAN":
+                    iban = id_entry.get("identification", "") or ""
+                    break
+        holder_name = str(acc.get("name") or "")
+        is_joint = 1 if "&" in holder_name else 0
+    else:
+        account_id = str(acc)
+        iban = ""
+        currency = ""
+        holder_name = ""
+        is_joint = 0
+
+    if not iban or not currency or not holder_name:
+        det = fetch_account_details(account_id)
+        iban = iban or det["iban"]
+        currency = currency or det["currency"]
+        if det["is_joint"]:
+            is_joint = 1
+
+    return account_id, iban, currency, is_joint
+
+
 # --- Bank discovery ---
 
 def list_banks(country: str = None) -> list[dict]:
@@ -110,41 +208,17 @@ def complete_auth(redirect_url: str, bank_name: str, bank_country: str,
     )
 
     for i, acc in enumerate(raw_accounts):
-        if isinstance(acc, dict):
-            account_id = acc.get("uid", "")
-            if not account_id:
-                raise ValueError(
-                    f"Account {i + 1} has no 'uid' field. "
-                    f"Available keys: {list(acc.keys())}. "
-                    "Please report this so support for this bank can be added."
-                )
-            currency = acc.get("currency", "")
-            acc_id_obj = acc.get("account_id", {}) or {}
-            iban = acc_id_obj.get("iban", "") or ""
-            if not iban:
-                for id_entry in acc.get("all_account_ids") or []:
-                    if id_entry.get("scheme_name") == "IBAN":
-                        iban = id_entry.get("identification", "")
-                        break
-            if not iban:
-                for id_entry in acc.get("all_account_ids") or []:
-                    if id_entry.get("scheme_name") == "BBAN":
-                        iban = id_entry.get("identification", "")
-                        break
-        else:
-            account_id = acc
-            currency = ""
-            iban = ""
-
-        if iban:
-            acc_label = f"{display_name} ({iban[-4:]})"
-        else:
-            acc_label = f"{display_name} {i + 1}"
-        if currency:
-            acc_label += f" {currency}"
-
-        upsert_bank_account(account_id=account_id, session_id=session_id,
-                            display_name=acc_label, iban=iban, currency=currency)
+        account_id, iban, currency, is_joint = _extract_or_fetch_account_meta(acc, i)
+        acc_label = build_account_label(display_name, i, iban=iban, currency=currency, is_joint=is_joint)
+        upsert_bank_account(
+            account_id=account_id,
+            session_id=session_id,
+            display_name=acc_label,
+            iban=iban,
+            currency=currency,
+            is_joint=is_joint,
+            preserve_custom_name=True,
+        )
 
     return session_id, len(raw_accounts)
 
@@ -175,30 +249,17 @@ def restore_session(session_id: str) -> int:
     )
 
     for i, acc in enumerate(raw_accounts):
-        if isinstance(acc, dict):
-            account_id = acc.get("uid", "")
-            currency = acc.get("currency", "")
-            acc_id_obj = acc.get("account_id", {}) or {}
-            iban = acc_id_obj.get("iban", "") or ""
-            if not iban:
-                for id_entry in acc.get("all_account_ids") or []:
-                    if id_entry.get("scheme_name") == "IBAN":
-                        iban = id_entry.get("identification", "")
-                        break
-        else:
-            account_id = str(acc)
-            currency = ""
-            iban = ""
-
-        if iban:
-            acc_label = f"{bank_name} ({iban[-4:]})"
-        else:
-            acc_label = f"{bank_name} {i + 1}"
-        if currency:
-            acc_label += f" {currency}"
-
-        upsert_bank_account(account_id=account_id, session_id=session_id,
-                            display_name=acc_label, iban=iban, currency=currency)
+        account_id, iban, currency, is_joint = _extract_or_fetch_account_meta(acc, i)
+        acc_label = build_account_label(bank_name, i, iban=iban, currency=currency, is_joint=is_joint)
+        upsert_bank_account(
+            account_id=account_id,
+            session_id=session_id,
+            display_name=acc_label,
+            iban=iban,
+            currency=currency,
+            is_joint=is_joint,
+            preserve_custom_name=True,
+        )
 
     return len(raw_accounts)
 
@@ -399,6 +460,13 @@ def fetch_and_store(date_from="2024-01-01", date_to=None):
                 continuation_key = data.get("continuation_key")
                 if not continuation_key:
                     break
+
+    if total > 0:
+        try:
+            from finapp.agent import apply_rules
+            apply_rules()
+        except Exception:
+            pass
 
     if expired:
         raise ConsentExpiredError(expired, synced=total)
